@@ -1,3 +1,4 @@
+
 import asyncio
 import logging
 import os
@@ -12,6 +13,7 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
+    FSInputFile,
 )
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
@@ -41,6 +43,7 @@ def init_db():
                 user_id INTEGER NOT NULL,
                 username TEXT,
                 nickname TEXT NOT NULL,
+                reg_date TEXT NOT NULL DEFAULT 'Не указана',
                 server TEXT NOT NULL,
                 reg_place TEXT NOT NULL,
                 status TEXT DEFAULT 'Ожидает проверки',
@@ -48,6 +51,18 @@ def init_db():
                 created_at TEXT NOT NULL
             )
         """)
+
+        # Добавляем колонку в старую базу, если её там ещё нет
+        columns = [
+            row[1] for row in conn.execute(
+                "PRAGMA table_info(checks)"
+            ).fetchall()
+        ]
+
+        if "reg_date" not in columns:
+            conn.execute(
+                "ALTER TABLE checks ADD COLUMN reg_date TEXT NOT NULL DEFAULT 'Не указана'"
+            )
 
 
 def write_log(text: str):
@@ -58,6 +73,7 @@ def write_log(text: str):
 
 class Application(StatesGroup):
     nickname = State()
+    reg_date = State()
     server = State()
     reg_place = State()
 
@@ -95,7 +111,6 @@ async def start(message: Message, state: FSMContext):
     await message.answer(
         "Привет! Это бот для ручной проверки аккаунта Black Russia.\n\n"
         "Нажми /check, чтобы отправить заявку.\n"
-        "⚠️ Не отправляй пароли, коды входа или другие секреты."
     )
 
 
@@ -109,11 +124,31 @@ async def check_start(message: Message, state: FSMContext):
 @dp.message(Application.nickname)
 async def get_nickname(message: Message, state: FSMContext):
     nickname = (message.text or "").strip()
+
     if not nickname or len(nickname) > 50:
-        await message.answer("Ник должен содержать от 1 до 50 символов. Попробуй ещё раз:")
+        await message.answer(
+            "Ник должен содержать от 1 до 50 символов. Попробуй ещё раз:"
+        )
         return
 
     await state.update_data(nickname=nickname)
+    await state.set_state(Application.reg_date)
+    await message.answer(
+        "Укажи пароль от аккаунта."
+    )
+
+
+@dp.message(Application.reg_date)
+async def get_reg_date(message: Message, state: FSMContext):
+    reg_date = (message.text or "").strip()
+
+    if not reg_date or len(reg_date) > 50:
+        await message.answer(
+            "Укажи пароль от аккаунта:"
+        )
+        return
+
+    await state.update_data(reg_date=reg_date)
     await state.set_state(Application.server)
     await message.answer("На каком сервере находится аккаунт?")
 
@@ -121,20 +156,26 @@ async def get_nickname(message: Message, state: FSMContext):
 @dp.message(Application.server)
 async def get_server(message: Message, state: FSMContext):
     server = (message.text or "").strip()
+
     if not server or len(server) > 60:
         await message.answer("Укажи название сервера (до 60 символов):")
         return
 
     await state.update_data(server=server)
     await state.set_state(Application.reg_place)
-    await message.answer("Укажи место регистрации аккаунта (город/регион, если помнишь):")
+    await message.answer(
+        "Укажи место регистрации аккаунта (город/регион, если помнишь):"
+    )
 
 
 @dp.message(Application.reg_place)
 async def get_reg_place(message: Message, state: FSMContext):
     reg_place = (message.text or "").strip()
+
     if not reg_place or len(reg_place) > 100:
-        await message.answer("Ответ должен быть от 1 до 100 символов. Попробуй ещё раз:")
+        await message.answer(
+            "Ответ должен быть от 1 до 100 символов. Попробуй ещё раз:"
+        )
         return
 
     data = await state.get_data()
@@ -146,12 +187,13 @@ async def get_reg_place(message: Message, state: FSMContext):
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.execute(
             """INSERT INTO checks
-            (user_id, username, nickname, server, reg_place, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)""",
+            (user_id, username, nickname, reg_date, server, reg_place, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (
                 message.from_user.id,
                 username,
                 data["nickname"],
+                data["reg_date"],
                 data["server"],
                 reg_place,
                 created_at,
@@ -160,8 +202,12 @@ async def get_reg_place(message: Message, state: FSMContext):
         check_id = cursor.lastrowid
 
     write_log(
-        f"Новая заявка #{check_id}; user_id={message.from_user.id}; "
-        f"nick={data['nickname']}; server={data['server']}"
+        f"Новая заявка #{check_id}; "
+        f"user_id={message.from_user.id}; "
+        f"nick={data['nickname']}; "
+        f"reg_date={data['reg_date']}; "
+        f"server={data['server']}; "
+        f"reg_place={reg_place}"
     )
 
     await message.answer(
@@ -175,6 +221,7 @@ async def get_reg_place(message: Message, state: FSMContext):
         f"Telegram ID: {message.from_user.id}\n"
         f"Username: @{username if username else 'не указан'}\n\n"
         f"Игровой ник: {data['nickname']}\n"
+        f"Дата регистрации: {data['password']}\n"
         f"Сервер: {data['server']}\n"
         f"Место регистрации: {reg_place}"
     )
@@ -192,7 +239,10 @@ async def get_reg_place(message: Message, state: FSMContext):
 @dp.callback_query(F.data.startswith("status:"))
 async def set_status(callback: CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Эта кнопка доступна только администратору.", show_alert=True)
+        await callback.answer(
+            "Эта кнопка доступна только администратору.",
+            show_alert=True
+        )
         return
 
     try:
@@ -207,6 +257,7 @@ async def set_status(callback: CallbackQuery):
         "violation": "Есть нарушения",
         "extra": "Дополнительная проверка",
     }
+
     status = statuses.get(status_key)
 
     if status is None:
@@ -249,7 +300,7 @@ async def admin_panel(message: Message):
 
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
-            """SELECT id, nickname, server, status, created_at
+            """SELECT id, nickname, reg_date, server, reg_place, status, created_at
             FROM checks ORDER BY id DESC LIMIT 10"""
         ).fetchall()
 
@@ -258,10 +309,14 @@ async def admin_panel(message: Message):
         return
 
     lines = ["📋 Последние 10 заявок:"]
+
     for row in rows:
         lines.append(
-            f"#{row[0]} — {row[1]} | {row[2]}\n"
-            f"Статус: {row[3]} | {row[4]}"
+            f"#{row[0]} — {row[1]}\n"
+            f"Дата регистрации: {row[2]}\n"
+            f"Сервер: {row[3]}\n"
+            f"Место регистрации: {row[4]}\n"
+            f"Статус: {row[5]} | {row[6]}"
         )
 
     await message.answer("\n\n".join(lines))
@@ -273,13 +328,15 @@ async def find_check(message: Message):
         return
 
     query = (message.text or "").partition(" ")[2].strip()
+
     if not query:
         await message.answer("Использование: /find игровой_ник")
         return
 
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
-            """SELECT id, user_id, nickname, server, status, created_at
+            """SELECT id, user_id, nickname, reg_date, server,
+                      reg_place, status, created_at
             FROM checks
             WHERE nickname LIKE ? OR CAST(user_id AS TEXT) LIKE ?
             ORDER BY id DESC LIMIT 20""",
@@ -291,11 +348,15 @@ async def find_check(message: Message):
         return
 
     lines = ["🔎 Результаты поиска:"]
+
     for row in rows:
         lines.append(
-            f"#{row[0]} | {row[2]} | {row[3]}\n"
+            f"#{row[0]} | {row[2]}\n"
+            f"Дата регистрации: {row[3]}\n"
+            f"Сервер: {row[4]}\n"
+            f"Место регистрации: {row[5]}\n"
             f"Telegram ID: {row[1]}\n"
-            f"Статус: {row[4]} | {row[5]}"
+            f"Статус: {row[6]} | {row[7]}"
         )
 
     await message.answer("\n\n".join(lines))
@@ -310,7 +371,6 @@ async def send_logs(message: Message):
         await message.answer("Логов пока нет.")
         return
 
-    from aiogram.types import FSInputFile
     await message.answer_document(FSInputFile(LOG_PATH))
 
 
